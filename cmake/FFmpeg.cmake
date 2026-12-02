@@ -32,15 +32,19 @@
 
 include(ExternalProject)
 
-set(FFMPEG_INSTALL_DIR "${PROJECT_BINARY_DIR}/ffmpeg-install")
-
 # Link order matters for static libraries, and it is the dependency order: avformat needs
 # avcodec, both need avutil. The file names are the same on every platform — the win32 branch
 # of ffmpeg's configure renames only the *shared* libraries, so even lib.exe emits libavcodec.a.
 set(FFMPEG_COMPONENTS avformat avcodec swscale avutil)
-foreach(component ${FFMPEG_COMPONENTS})
-    list(APPEND FFMPEG_LIBRARIES "${FFMPEG_INSTALL_DIR}/lib/lib${component}.a")
-endforeach()
+
+# The libraries an ffmpeg installed into <install_dir> consists of, in link order.
+function(ffmpeg_libraries out install_dir)
+    set(libraries "")
+    foreach(component ${FFMPEG_COMPONENTS})
+        list(APPEND libraries "${install_dir}/lib/lib${component}.a")
+    endforeach()
+    set(${out} ${libraries} PARENT_SCOPE)
+endfunction()
 
 set(FFMPEG_CONFIGURE_FLAGS
     --prefix=<INSTALL_DIR>
@@ -139,6 +143,16 @@ else()
             --host-cflags=-isysroot${CMAKE_OSX_SYSROOT}
             --host-ldflags=-isysroot${CMAKE_OSX_SYSROOT})
     endif()
+
+    # And the oldest macOS the game is built for. configure names none, so clang built for
+    # the SDK's own macOS, and the game's link warned that ffmpeg's objects were "built for
+    # newer macOS version than being linked". (configure hands --extra-cflags to the
+    # assembler too, so this reaches the aarch64 .S files.)
+    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+        list(APPEND FFMPEG_CONFIGURE_FLAGS
+            --extra-cflags=-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}
+            --extra-ldflags=-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET})
+    endif()
 endif()
 
 # The source tarball is fetched here, at configure time, not by ExternalProject at build
@@ -194,21 +208,110 @@ if(NOT _ffmpeg_hash STREQUAL FFMPEG_SHA256)
     endif()
 endif()
 
-ExternalProject_Add(ffmpeg_external
-    URL      "${FFMPEG_TARBALL}"
-    URL_HASH SHA256=${FFMPEG_SHA256}
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    PREFIX      "${PROJECT_BINARY_DIR}/ffmpeg"
-    INSTALL_DIR "${FFMPEG_INSTALL_DIR}"
-    CONFIGURE_COMMAND ${FFMPEG_ENV} ${FFMPEG_SHELL} <SOURCE_DIR>/configure ${FFMPEG_CONFIGURE_FLAGS}
-    BUILD_COMMAND     ${FFMPEG_ENV} ${FFMPEG_MAKE} -j4
-    INSTALL_COMMAND   ${FFMPEG_ENV} ${FFMPEG_MAKE} install
-    BUILD_BYPRODUCTS  ${FFMPEG_LIBRARIES}   # Ninja will not schedule a step whose output it cannot name
-    LOG_CONFIGURE TRUE
-    LOG_BUILD     TRUE
-    LOG_INSTALL   TRUE
-    LOG_OUTPUT_ON_FAILURE TRUE
-)
+# One ffmpeg, built under <build>/<dir>, configured with the flags above plus any given
+# after the install directory.
+function(ffmpeg_build name dir install_dir)
+    ffmpeg_libraries(libraries "${install_dir}")
+    ExternalProject_Add(${name}
+        URL      "${FFMPEG_TARBALL}"
+        URL_HASH SHA256=${FFMPEG_SHA256}
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        PREFIX      "${PROJECT_BINARY_DIR}/${dir}"
+        INSTALL_DIR "${install_dir}"
+        CONFIGURE_COMMAND ${FFMPEG_ENV} ${FFMPEG_SHELL} <SOURCE_DIR>/configure ${FFMPEG_CONFIGURE_FLAGS} ${ARGN}
+        BUILD_COMMAND     ${FFMPEG_ENV} ${FFMPEG_MAKE} -j4
+        INSTALL_COMMAND   ${FFMPEG_ENV} ${FFMPEG_MAKE} install
+        BUILD_BYPRODUCTS  ${libraries}   # Ninja will not schedule a step whose output it cannot name
+        LOG_CONFIGURE TRUE
+        LOG_BUILD     TRUE
+        LOG_INSTALL   TRUE
+        LOG_OUTPUT_ON_FAILURE TRUE
+    )
+endfunction()
+
+# The flags for one macOS architecture. The compiler is told with -arch (configure passes
+# --extra-cflags on to the assembler as well) and configure with --arch. An architecture
+# other than the build machine's is a cross-compile: configure then runs nothing it builds,
+# and its host compiler, which builds the code generators that do run here, would be gcc
+# unless named.
+function(ffmpeg_macos_arch_flags out arch)
+    set(flags --arch=${arch} "--extra-cflags=-arch ${arch}" "--extra-ldflags=-arch ${arch}")
+    if(NOT arch STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
+        list(APPEND flags --enable-cross-compile --host-cc=${CMAKE_C_COMPILER})
+    endif()
+    set(${out} ${flags} PARENT_SCOPE)
+endfunction()
+
+# The macOS architectures to build for are CMAKE_OSX_ARCHITECTURES: empty means the
+# compiler's own, and "arm64;x86_64" a universal game. CMake builds the game's code for
+# both in one pass of clang; ffmpeg's configure cannot, because it settles on one
+# architecture and writes it into config.h (ARCH_AARCH64 or ARCH_X86_64, and which of
+# their code is built). So each architecture named gets an ffmpeg of its own, built in
+# ffmpeg_<arch>/ and installed into ffmpeg_<arch>-install/, and for a universal game lipo
+# joins their libraries into ffmpeg-universal-install/. The headers come from the first:
+# what ffmpeg installs is the same for every architecture (avconfig.h says little-endian
+# and fast unaligned access for both).
+#
+# No two architectures share a folder, nor do a single and a universal game share the
+# folder they link from, because neither half of ffmpeg's build starts afresh. Its makefile
+# adds objects to the existing .a (ar rc), so a tree rebuilt for another architecture came
+# out with both, the stale one included; and going back to a setting whose build is up to
+# date installs nothing, so a shared install folder would still hold the other setting's
+# libraries. (One architecture's ffmpeg is the same build whether the game is built for it
+# alone or is universal, so those two share it.) FFMPEG_INSTALL_DIR is what this setting
+# links.
+set(FFMPEG_ARCHITECTURES "")
+if(APPLE)
+    set(FFMPEG_ARCHITECTURES ${CMAKE_OSX_ARCHITECTURES})
+endif()
+list(LENGTH FFMPEG_ARCHITECTURES _ffmpeg_arch_count)
+
+if(_ffmpeg_arch_count EQUAL 0)
+    set(FFMPEG_INSTALL_DIR "${PROJECT_BINARY_DIR}/ffmpeg-install")
+    ffmpeg_build(ffmpeg_external ffmpeg "${FFMPEG_INSTALL_DIR}")
+else()
+    set(_ffmpeg_arch_targets "")
+    foreach(arch ${FFMPEG_ARCHITECTURES})
+        ffmpeg_macos_arch_flags(_ffmpeg_flags ${arch})
+        ffmpeg_build(ffmpeg_${arch} ffmpeg_${arch} "${PROJECT_BINARY_DIR}/ffmpeg_${arch}-install" ${_ffmpeg_flags})
+        list(APPEND _ffmpeg_arch_targets ffmpeg_${arch})
+    endforeach()
+
+    if(_ffmpeg_arch_count EQUAL 1)
+        set(FFMPEG_INSTALL_DIR "${PROJECT_BINARY_DIR}/ffmpeg_${FFMPEG_ARCHITECTURES}-install")
+        # The target the rest of the engine waits on (Video/CMakeLists.txt).
+        add_custom_target(ffmpeg_external)
+    else()
+        set(FFMPEG_INSTALL_DIR "${PROJECT_BINARY_DIR}/ffmpeg-universal-install")
+        set(_ffmpeg_slices "")
+        set(_ffmpeg_lipo "")
+        foreach(component ${FFMPEG_COMPONENTS})
+            set(_component_slices "")
+            foreach(arch ${FFMPEG_ARCHITECTURES})
+                list(APPEND _component_slices "${PROJECT_BINARY_DIR}/ffmpeg_${arch}-install/lib/lib${component}.a")
+            endforeach()
+            list(APPEND _ffmpeg_slices ${_component_slices})
+            list(APPEND _ffmpeg_lipo
+                COMMAND lipo -create ${_component_slices} -output "${FFMPEG_INSTALL_DIR}/lib/lib${component}.a")
+        endforeach()
+        list(GET FFMPEG_ARCHITECTURES 0 _ffmpeg_first_arch)
+        list(JOIN FFMPEG_ARCHITECTURES " and " _ffmpeg_arch_names)
+        ffmpeg_libraries(_ffmpeg_universal "${FFMPEG_INSTALL_DIR}")
+
+        add_custom_command(
+            OUTPUT  ${_ffmpeg_universal}
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${FFMPEG_INSTALL_DIR}/lib"
+            ${_ffmpeg_lipo}
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${PROJECT_BINARY_DIR}/ffmpeg_${_ffmpeg_first_arch}-install/include" "${FFMPEG_INSTALL_DIR}/include"
+            DEPENDS ${_ffmpeg_slices}
+            COMMENT "Joining ffmpeg's ${_ffmpeg_arch_names} libraries into universal ones"
+            VERBATIM)
+        # The target the rest of the engine waits on (Video/CMakeLists.txt).
+        add_custom_target(ffmpeg_external DEPENDS ${_ffmpeg_universal})
+    endif()
+    add_dependencies(ffmpeg_external ${_ffmpeg_arch_targets})
+endif()
 
 # The libraries do not exist at configure time — ExternalProject builds them — so the imported
 # targets point at where they *will* be, and the include directory has to be created now, or
