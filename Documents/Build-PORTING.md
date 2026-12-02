@@ -259,6 +259,16 @@ That has consequences, and they are the price of the deal:
 - `rpcndr.h` declares a global **`byte`**, which is ambiguous against `std::byte` wherever
   `using namespace std` is in scope. `_HAS_STD_BYTE=0`.
 
+### macOS — ffmpeg is built for one Mac at a time
+
+`CMAKE_OSX_ARCHITECTURES="arm64;x86_64"` builds a universal game: CMake hands clang both
+`-arch` flags and gets fat objects back. ffmpeg's configure cannot do that. It settles on one
+architecture and writes it into `config.h` (`ARCH_AARCH64` or `ARCH_X86_64`, and the code that
+goes with each), so `cmake/FFmpeg.cmake` builds one ffmpeg per architecture listed and joins
+their libraries with `lipo`. It also passes `CMAKE_OSX_DEPLOYMENT_TARGET` on, which configure
+would not otherwise know of. Without it, ffmpeg's objects were built for the SDK's macOS, and
+every link of the game warned that they were "built for newer macOS version than being linked".
+
 ## Real bugs this turned up
 
 Not portability defects — actual bugs, on every platform:
